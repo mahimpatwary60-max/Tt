@@ -613,16 +613,18 @@ def build_poll_markup_and_text(poll_id: int) -> Tuple[Optional[str], Optional[In
     keyboard = []
     if is_active:
         flask_verify_url = f"{BASE_URL}/verify?poll_id={poll_id}"
-        if BASE_URL.startswith("https://"):
-            verify_btn = color_btn(
-                text="🛡️ Vᴇʀɪꜰʏ IP ᴛᴏ Vᴏᴛᴇ",
-                web_app=WebAppInfo(url=flask_verify_url),
-                style="primary",
-            )
-        elif bot_username:
+        if bot_username:
+            # Telegram channels do NOT allow `web_app` buttons (causes BUTTON_TYPE_INVALID).
+            # Deep-link to bot DM where the WebAppInfo Mini App button opens safely.
             verify_btn = color_btn(
                 text="🛡️ Vᴇʀɪꜰʏ IP ᴛᴏ Vᴏᴛᴇ",
                 url=f"https://t.me/{bot_username}?start=verify_{poll_id}",
+                style="primary",
+            )
+        elif BASE_URL.startswith("https://"):
+            verify_btn = color_btn(
+                text="🛡️ Vᴇʀɪꜰʏ IP ᴛᴏ Vᴏᴛᴇ",
+                url=flask_verify_url,
                 style="primary",
             )
         else:
@@ -1135,6 +1137,12 @@ def flask_verify_page():
 def flask_health():
     """Health check endpoint for Render deployments."""
     return jsonify({"status": "ok", "base_url": BASE_URL})
+
+
+def check_vpn_sync(ip: str) -> bool:
+    """Checks whether an IP appears to be a VPN, proxy, or hosting datacenter."""
+    if not ip or ip in ("127.0.0.1", "localhost", "::1", "unknown"):
+        return False
     try:
         resp = requests.get(f"http://ip-api.com/json/{ip}?fields=status,proxy,hosting", timeout=3)
         data = resp.json()
