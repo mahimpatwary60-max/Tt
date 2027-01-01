@@ -48,7 +48,7 @@ from telegram.ext import (
 # CONFIGURATION
 # =====================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9154797645:AAFTEoz6b_ReER9b5JcGwEBqAKQG-4jQajo")
-ADMIN_IDS = [9121455986,7276206449,7079833447]
+ADMIN_IDS = [9121455986]
 BASE_URL = (
     os.getenv("BASE_URL")
     or os.getenv("RENDER_EXTERNAL_URL")
@@ -343,6 +343,16 @@ def init_db():
             )
         """)
 
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS force_join_channels (
+                channel_id TEXT PRIMARY KEY,
+                channel_username TEXT,
+                title TEXT,
+                added_by INTEGER,
+                added_at INTEGER
+            )
+        """)
+
         conn.commit()
         conn.close()
         logger.info("SQLite database initialized successfully.")
@@ -475,6 +485,124 @@ def is_user_banned(user_id: int) -> bool:
         return bool(row and row[0] == 1)
     except Exception:
         return False
+
+
+def get_force_join_channels() -> List[Tuple[str, str, str]]:
+    """Returns all global force-join channels as (channel_id, channel_username, title)."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute(
+            "SELECT channel_id, channel_username, title FROM force_join_channels ORDER BY added_at ASC"
+        ).fetchall()
+        conn.close()
+        return rows
+    except Exception:
+        return []
+
+
+def add_force_join_channel(channel_id: str, channel_username: str, title: str, added_by: int):
+    """Saves a global force-join channel into SQLite."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO force_join_channels (channel_id, channel_username, title, added_by, added_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (str(channel_id), channel_username or "", title or str(channel_id), int(added_by), int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+
+
+def remove_force_join_channel(channel_id: str) -> bool:
+    """Removes a global force-join channel from SQLite."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.execute("DELETE FROM force_join_channels WHERE channel_id = ?", (str(channel_id),))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+async def get_missing_force_join_channels(bot, user_id: int) -> List[Tuple[str, str, str]]:
+    """Returns list of global force-join channels the user has not joined yet."""
+    if is_admin_user(user_id):
+        return []
+    channels = get_force_join_channels()
+    if not channels:
+        return []
+    missing = []
+    for ch_id, ch_uname, title in channels:
+        try:
+            chat_ref = int(ch_id) if str(ch_id).lstrip("-").isdigit() else ch_id
+            member = await bot.get_chat_member(chat_id=chat_ref, user_id=user_id)
+            if member.status in ("left", "kicked"):
+                missing.append((ch_id, ch_uname, title))
+        except Exception:
+            # Skip unreachable channels safely so the bot doesn't lock everyone out
+            pass
+    return missing
+
+
+def build_force_join_markup(missing: List[Tuple[str, str, str]]) -> InlineKeyboardMarkup:
+    """Builds inline keyboard with Join buttons for missing global force-join channels."""
+    kb = []
+    for ch_id, ch_uname, title in missing:
+        clean = (ch_uname or "").lstrip("@").strip()
+        if clean and not clean.startswith("-"):
+            kb.append([color_btn(f"📢 Jᴏɪɴ {title or clean}", url=f"https://t.me/{clean}", style="primary")])
+    kb.append([color_btn("✅ I Hᴀᴠᴇ Jᴏɪɴᴇᴅ", callback_data="user:check_fjoin", style="success")])
+    return InlineKeyboardMarkup(kb)
+
+
+async def enforce_access_or_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Centralized gatekeeper checking:
+    1. Global Ban / Unban
+    2. Maintenance mode (non-admins)
+    3. Global Force-Join channels (non-admins)
+    Returns True if access is ALLOWED, False if blocked and already replied.
+    """
+    user = update.effective_user
+    if not user:
+        return False
+    register_user(user)
+    lang = get_user_lang(user.id)
+
+    if is_user_banned(user.id):
+        msg = "🚫 আপনি এই বট থেকে ব্যান হয়েছেন।" if lang == "bn" else "🚫 You are banned from using this bot."
+        if update.callback_query:
+            await update.callback_query.answer(msg, show_alert=True)
+        elif update.message:
+            await update.message.reply_text(msg)
+        return False
+
+    if get_setting("maintenance", "0") == "1" and not is_admin_user(user.id):
+        msg = "🔧 বট বর্তমানে মেইনটেন্যান্সে আছে।" if lang == "bn" else "🔧 Bot is currently under maintenance."
+        if update.callback_query:
+            await update.callback_query.answer(msg, show_alert=True)
+        elif update.message:
+            await update.message.reply_text(msg)
+        return False
+
+    missing = await get_missing_force_join_channels(context.bot, user.id)
+    if missing:
+        msg = (
+            "📢 <b>বট ব্যবহার করতে নিচের চ্যানেলগুলোতে জয়েন করুন:</b>"
+            if lang == "bn"
+            else "📢 <b>Please join the required channel(s) below to continue:</b>"
+        )
+        markup = build_force_join_markup(missing)
+        if update.callback_query:
+            await update.callback_query.answer("⚠️ Join all required channels first!", show_alert=True)
+            try:
+                await update.callback_query.message.reply_text(msg, parse_mode="HTML", reply_markup=markup)
+            except Exception:
+                pass
+        elif update.message:
+            await update.message.reply_text(msg, parse_mode="HTML", reply_markup=markup)
+        return False
+
+    return True
 
 
 async def notify_user_dm(user_id: int, message_html: str):
@@ -1290,6 +1418,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_user(user)
     lang = get_user_lang(user.id)
 
+    if not await enforce_access_or_reply(update, context):
+        return
+
     if context.args and context.args[0].startswith("verify_"):
         try:
             pid = int(context.args[0].split("_", 1)[1])
@@ -1363,6 +1494,8 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def verify_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Provides a clickable verification button for a specific poll ID."""
     user = update.effective_user
+    if not await enforce_access_or_reply(update, context):
+        return
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("🛡️ Use: <code>/verify &lt;poll_id&gt;</code>", parse_mode="HTML")
         return
@@ -1424,10 +1557,12 @@ async def show_admin_panel(target, is_edit: bool = True):
     vpn_status = "ON 🟢" if get_setting("vpn_block", "1") == "1" else "OFF 🔴"
     maint_status = "ON 🔴" if get_setting("maintenance", "0") == "1" else "OFF 🟢"
     admin_count = len(get_all_admin_ids())
+    fjoin_count = len(get_force_join_channels())
 
     text = (
         f"👑 <b>Aᴅᴍɪɴ Pᴀɴᴇʟ</b>\n\n"
         f"👥 Total Users: <b>{total_users}</b> • 👑 Admins: <b>{admin_count}</b>\n"
+        f"📢 Force-Join Channels: <b>{fjoin_count}</b>\n"
         f"📊 Polls: <b>{active_polls}</b> Active / <b>{total_polls}</b> Total\n"
         f"✅ Active Votes: <b>{active_votes}</b>\n"
         f"❌ Cancelled (Left): <b>{cancelled_votes}</b>\n\n"
@@ -1442,6 +1577,13 @@ async def show_admin_panel(target, is_edit: bool = True):
         ],
         [
             color_btn("👑 Mᴀɴᴀɢᴇ Aᴅᴍɪɴꜱ", callback_data="admin:admins", style="primary"),
+            color_btn(f"📢 Fᴏʀᴄᴇ Jᴏɪɴ ({fjoin_count})", callback_data="admin:fjoin", style="primary"),
+        ],
+        [
+            color_btn("🚫 Bᴀɴ ʙʏ ID", callback_data="admin:ban_id_prompt", style="danger"),
+            color_btn("✅ Uɴʙᴀɴ ʙʏ ID", callback_data="admin:unban_id_prompt", style="success"),
+        ],
+        [
             color_btn("📢 Bʀᴏᴀᴅᴄᴀꜱᴛ", callback_data="admin:broadcast", style="success"),
         ],
         [
@@ -1459,24 +1601,21 @@ async def show_admin_panel(target, is_edit: bool = True):
         await target.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
-async def show_admins_manager(message):
-    """Displays current admins with one-tap Remove for dynamic admins plus Add/Remove by ID."""
-    all_admins = get_all_admin_ids()
-    lines = ["👑 <b>Aᴅᴍɪɴ Mᴀɴᴀɢᴇᴍᴇɴᴛ</b>\n"]
+async def show_force_join_manager(message):
+    """Displays global force-join channels with Add and Remove buttons."""
+    channels = get_force_join_channels()
+    lines = ["📢 <b>Gʟᴏʙᴀʟ Fᴏʀᴄᴇ-Jᴏɪɴ Cʜᴀɴɴᴇʟꜱ</b>\n"]
     kb = []
-    for uid in all_admins:
-        label = format_owner_label(uid)
-        role_tag = "Super Admin" if is_super_admin(uid) else "Admin"
-        lines.append(f"• {label} (<code>{uid}</code>) — <b>{role_tag}</b>")
-        if not is_super_admin(uid):
+    if not channels:
+        lines.append("<i>No force-join channels configured yet.</i>")
+    else:
+        for ch_id, ch_uname, title in channels:
+            handle = f"@{ch_uname.lstrip('@')}" if ch_uname and not ch_uname.startswith("-") else ch_id
+            lines.append(f"• <b>{title}</b> ({handle})")
             kb.append([
-                color_btn(f"🗑️ Rᴇᴍᴏᴠᴇ {label} ({uid})", callback_data=f"admin:del_admin:{uid}", style="danger")
+                color_btn(f"🗑️ Rᴇᴍᴏᴠᴇ {title[:18]}", callback_data=f"admin:del_fjoin:{ch_id}", style="danger")
             ])
-
-    kb.append([
-        color_btn("➕ Aᴅᴅ Aᴅᴍɪɴ", callback_data="admin:add_admin_prompt", style="success"),
-        color_btn("🗑️ Rᴇᴍᴏᴠᴇ ʙʏ ID", callback_data="admin:del_admin_prompt", style="danger"),
-    ])
+    kb.append([color_btn("➕ Aᴅᴅ Fᴏʀᴄᴇ-Jᴏɪɴ Cʜᴀɴɴᴇʟ", callback_data="admin:add_fjoin_prompt", style="success")])
     kb.append([color_btn("⬅️ Bᴀᴄᴋ ᴛᴏ Aᴅᴍɪɴ Pᴀɴᴇʟ", callback_data="admin:home", style="primary")])
     await message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1566,6 +1705,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "noop":
         await query.answer()
+        return
+
+    if data == "user:check_fjoin":
+        missing = await get_missing_force_join_channels(context.bot, user.id)
+        if missing:
+            await query.answer("⚠️ You still haven't joined all required channels!", show_alert=True)
+        else:
+            await query.answer("✅ Verified! You can now use the bot.", show_alert=True)
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+        return
+
+    # Always check global Ban/Unban and Force-Join on every callback action (except admin self-checks)
+    if not data.startswith("admin:") and not await enforce_access_or_reply(update, context):
         return
 
     if data.startswith("verify_info:"):
@@ -1986,6 +2141,25 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_admin_panel(query.message, is_edit=True)
         elif action == "admins":
             await show_admins_manager(query.message)
+        elif action == "fjoin":
+            await show_force_join_manager(query.message)
+        elif action == "add_fjoin_prompt":
+            context.user_data["state"] = "admin_add_fjoin"
+            await query.message.reply_text(
+                "📢 Send the channel <b>@username</b> or <b>Channel ID</b> to add as Force-Join.\n"
+                "<i>(Make sure the bot is an Admin in that channel.)</i>",
+                parse_mode="HTML",
+            )
+        elif action == "del_fjoin":
+            ch_id = ":".join(parts[2:])
+            remove_force_join_channel(ch_id)
+            await show_force_join_manager(query.message)
+        elif action == "ban_id_prompt":
+            context.user_data["state"] = "admin_ban_id"
+            await query.message.reply_text("🚫 Send the <b>Telegram User ID</b> to Ban globally:", parse_mode="HTML")
+        elif action == "unban_id_prompt":
+            context.user_data["state"] = "admin_unban_id"
+            await query.message.reply_text("✅ Send the <b>Telegram User ID</b> to Unban globally:", parse_mode="HTML")
         elif action == "add_admin_prompt":
             context.user_data["state"] = "admin_add_admin"
             await query.message.reply_text(
@@ -2125,6 +2299,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_user(user)
     lang = get_user_lang(user.id)
     text = update.message.text.strip()
+
+    if not await enforce_access_or_reply(update, context):
+        return
 
     if text in ("➕ Cʀᴇᴀᴛᴇ Nᴇᴡ Pᴏʟʟ", "➕ নতুন পোল তৈরি"):
         context.user_data["state"] = "await_channel"
@@ -2434,6 +2611,50 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"⚠️ User <code>{target_admin_id}</code> is not in the dynamic Admin list.",
                 parse_mode="HTML",
             )
+
+    elif state == "admin_add_fjoin" and is_admin_user(user.id):
+        context.user_data.clear()
+        try:
+            chat = await context.bot.get_chat(text)
+            bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
+            if bot_member.status not in ("administrator", "creator"):
+                await update.message.reply_text("⚠️ Make the bot an <b>Admin</b> in that channel first!", parse_mode="HTML")
+                return
+            add_force_join_channel(str(chat.id), chat.username or "", chat.title or str(chat.id), user.id)
+            await update.message.reply_text(
+                f"✅ Added Force-Join channel: <b>{chat.title or chat.id}</b>",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            await update.message.reply_text(f"❌ Could not add channel: <code>{e}</code>", parse_mode="HTML")
+
+    elif state == "admin_ban_id" and is_admin_user(user.id):
+        context.user_data.clear()
+        if not text.isdigit():
+            await update.message.reply_text("⚠️ Please send a valid numeric Telegram User ID.")
+            return
+        target_uid = int(text)
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            "INSERT INTO users (user_id, is_banned, joined_at) VALUES (?, 1, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET is_banned = 1",
+            (target_uid, int(time.time())),
+        )
+        conn.commit()
+        conn.close()
+        await update.message.reply_text(f"🚫 User <code>{target_uid}</code> has been globally banned.", parse_mode="HTML")
+
+    elif state == "admin_unban_id" and is_admin_user(user.id):
+        context.user_data.clear()
+        if not text.isdigit():
+            await update.message.reply_text("⚠️ Please send a valid numeric Telegram User ID.")
+            return
+        target_uid = int(text)
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("UPDATE users SET is_banned = 0 WHERE user_id = ?", (target_uid,))
+        conn.commit()
+        conn.close()
+        await update.message.reply_text(f"✅ User <code>{target_uid}</code> has been globally unbanned.", parse_mode="HTML")
 
     elif state == "admin_broadcast" and is_admin_user(user.id):
         context.user_data.clear()
