@@ -52,7 +52,6 @@ ADMIN_IDS = [9121455986]
 BASE_URL = (
     os.getenv("BASE_URL")
     or os.getenv("https://tt-4ig7.onrender.com/")
-    or "http://127.0.0.1:8000"
 ).rstrip("/")
 WEB_PORT = int(os.getenv("PORT", "8000"))
 DB_PATH = "ip_poll_bot.db"
