@@ -51,7 +51,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9154797645:AAFTEoz6b_ReER9b5JcGwEBqAKQG-4jQa
 ADMIN_IDS = [9121455986]
 BASE_URL = (
     os.getenv("BASE_URL")
-    or os.getenv("https://tt-4ig7.onrender.com/")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or "http://127.0.0.1:8000"
 ).rstrip("/")
 WEB_PORT = int(os.getenv("PORT", "8000"))
 DB_PATH = "ip_poll_bot.db"
@@ -615,7 +616,7 @@ def build_poll_markup_and_text(poll_id: int) -> Tuple[Optional[str], Optional[In
         if BASE_URL.startswith("https://"):
             verify_btn = color_btn(
                 text="🛡️ Vᴇʀɪꜰʏ IP ᴛᴏ Vᴏᴛᴇ",
-                url=flask_verify_url,
+                web_app=WebAppInfo(url=flask_verify_url),
                 style="primary",
             )
         elif bot_username:
