@@ -48,7 +48,7 @@ from telegram.ext import (
 # CONFIGURATION
 # =====================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9154797645:AAFTEoz6b_ReER9b5JcGwEBqAKQG-4jQajo")
-ADMIN_IDS = [9121455986]
+ADMIN_IDS = [9121455986,7276206449,7079833447]
 BASE_URL = (
     os.getenv("BASE_URL")
     or os.getenv("RENDER_EXTERNAL_URL")
