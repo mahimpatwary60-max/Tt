@@ -51,7 +51,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9154797645:AAFTEoz6b_ReER9b5JcGwEBqAKQG-4jQa
 ADMIN_IDS = [9121455986]
 BASE_URL = (
     os.getenv("BASE_URL")
-    or os.getenv("RENDER_EXTERNAL_URL")
+    or os.getenv("https://tt-4ig7.onrender.com/")
     or "http://127.0.0.1:8000"
 ).rstrip("/")
 WEB_PORT = int(os.getenv("PORT", "8000"))
